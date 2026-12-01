@@ -85,6 +85,16 @@ SGD 更新 `w ← w − lr·∇L`，默认 `lr = 0.1`。
    （旧任务提交返回 `superseded`），避免客户端崩溃把批次永久卡死。
    被延迟（`deferred`）的任务**仍占用预留**，客户端应重试同一个 `/submit`，
    而不是丢弃它。
+6. **计算完成时校验租约**：模拟计算在锁外进行，期间租约可能到期、批次也
+   可能被接手。领批返回前会重新校验：若租约已失效（`lease_expired`）或批次
+   已被接手（`batch_taken_over`），本次领批返回 `superseded`，任务以
+   `superseded` 记入批次历史；响应只报告**本次领批自己的**租约（已失效则为
+   `null`），不改变接手任务的租约，也不影响重算进度。
+7. **重置分轮**：`/admin/reset` 开启新一轮（`generation` 递增）。重置时仍在
+   计算的领批在完成时收到 `superseded`（原因 `training_reset`），且**不会**
+   登记进新一轮的批次历史；旧任务号对新轮次未知，提交返回 `unknown_job`
+   （HTTP 404）。重置不等待在途计算，其它批次的领批/提交在慢批计算期间
+   不受影响。
 
 ### 状态机
 
@@ -124,14 +134,14 @@ claim(v) ──compute──▶ submit
 
 | `status` | 含义 | 客户端动作 |
 |---|---|---|
-| `claimed` | 已领批并算完梯度 | 调 `/submit` |
+| `claimed` | 已领批并算完梯度，租约有效 | 调 `/submit` |
 | `applied` | 已更新，返回 `update_step` | 完成 |
 | `already_applied` | 该批已更新过，返回原 `update_step` | 完成（幂等） |
 | `recompute_required` | 梯度太陈旧，已丢弃并触发重算 | 稍后重新领批 |
 | `deferred` | 等待重算完成 / 重算额度用尽 | 重试**同一个** `/submit` |
 | `already_pending` | 该批已有在途任务 | 提交在途任务或等租约 |
-| `superseded` | 任务被更新的领批取代 | 重新领批 |
-| `rejected` | 参数/归属错误（`worker_mismatch` 等） | 修正请求 |
+| `superseded` | 任务被取代：更新的领批接手、租约在计算期间到期（`lease_expired`/`batch_taken_over`，领批时也可能返回），或计算期间训练被重置（`training_reset`） | 重新领批 |
+| `rejected` | 参数/归属错误（`worker_mismatch`、`unknown_job` 等） | 修正请求 |
 
 ---
 
@@ -154,6 +164,22 @@ curl -s -X POST localhost:8000/claim -H 'content-type: application/json' \
 完整可运行脚本：`demo/curl_examples.sh`（纯 curl）、`demo/demo.py`（含并发场景）、
 `demo/two_workers.py`（两个独立进程各跑一个事件循环）。
 
+**慢批过期、接手与计算中重置**（`demo/lease_reset_demo.sh`，纯 curl）：
+
+```bash
+TRAIN_CLAIM_LEASE_MS=1000 docker compose up --build -d   # 短租约便于演示
+bash demo/lease_reset_demo.sh
+```
+
+场景 1：worker A 的慢批计算（2.2 s）超过租约（1 s）→ worker B 接手领批成功；
+A 的领批完成时返回 `superseded`（`batch_taken_over`，`pending_expires_in_ms`
+为 `null`），A 的旧任务提交返回 `superseded`，B 正常 `applied`；批次历史中
+A 的任务记为 `superseded`、B 的任务记为 `applied`。
+
+场景 2：A 计算期间 `POST /admin/reset` 立即返回（不等慢批）→ A 的领批完成时
+返回 `superseded`（`training_reset`）；提交旧任务号返回 404 `unknown_job`；
+新一轮的批次历史不含旧任务，新一轮可正常领批提交。
+
 **实测片段**（`demo/demo.py`）：
 
 ```
@@ -174,12 +200,15 @@ final: version=36, applied_batches=36/36, training_mse=0.022
 
 ```
 $ pytest
-21 passed
+28 passed
 ```
 
 覆盖：数据集确定性、梯度与数值微分一致性、一步内陈旧接受、两步陈旧拒绝、
 重算期间“一步额度 + 之后阻塞”、每批幂等、租约过期与重领、重算接管在途任务、
-两工作器并发全流程收敛、API 各错误码（404/422）、模拟延迟触发重算。
+**慢批计算期间租约到期/被接手时领批返回 `superseded` 且只报自身租约**、
+**计算中重置使在途领批作废（`training_reset`）、旧任务号按未知任务处理、
+新一轮历史只含本轮任务**、两工作器并发全流程收敛、API 各错误码（404/422）、
+模拟延迟触发重算。
 
 并发压测（36 批随机打乱、两个 asyncio 工作器、随机 0–20 ms 延迟）实测：
 
@@ -195,6 +224,11 @@ errors: NONE
 校验项：36 批全部应用且各仅一次；`update_step` 恰为 1..36 的排列；无残留重算；
 `version == 36`。训练 MSE 从初始 0.0338 降至 ~0.018（最小二乘最优约 0.0091，
 SGD 单轮未完全收敛属预期）。
+
+短租约压测（租约 15 ms、计算 0–25 ms、训练中重置 3 次）实测：每轮约 30 个领批
+在计算期间因租约到期被作废（`leases_expired` ≈ 30，全部以 `superseded` 记入
+批次历史），重置作废旧任务号提交返回 `unknown_job`；最终仍 36/36 批各应用一次、
+`version == 36`、`update_step` 为 1..36 的排列、无残留 `pending` 任务。
 
 ---
 
@@ -229,14 +263,15 @@ SGD 单轮未完全收敛属预期）。
 app/
   data.py      内置数据生成与批切分
   model.py     NumPy 线性回归：MSE + 解析梯度
-  trainer.py   有界陈旧度 / 重算状态机 / 幂等 / 领批租约
+  trainer.py   有界陈旧度 / 重算状态机 / 幂等 / 领批租约 / 分轮重置
   main.py      FastAPI 路由与请求模型
 tests/
-  test_trainer.py  协议单元测试（13）
-  test_api.py      API 集成测试（8）
+  test_trainer.py  协议单元测试（17）
+  test_api.py      API 集成测试（11）
 demo/
-  demo.py          单进程双工作器完整演示
-  two_workers.py   两个独立进程并发训练
-  curl_examples.sh 纯 curl 演示
+  demo.py             单进程双工作器完整演示
+  two_workers.py      两个独立进程并发训练
+  curl_examples.sh    纯 curl 演示
+  lease_reset_demo.sh 慢批过期 / 接手 / 计算中重置演示
 Dockerfile / docker-compose.yml / requirements*.txt / pytest.ini
 ```

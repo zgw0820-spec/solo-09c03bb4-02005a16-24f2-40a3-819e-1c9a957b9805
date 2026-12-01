@@ -16,6 +16,16 @@ Consistency rules implemented here (see README for the full rationale):
   stale batches queue behind it.
 * A batch is updated at most once.  Re-submitting a job for a batch that has
   already been updated returns the original ``update_step``.
+* A claim whose compute outlives its lease (or loses the batch to a takeover
+  while computing) finishes as ``superseded``: the job is recorded as voided
+  in the batch history, the response reports only that claim's own (dead)
+  lease, and the takeover's lease and any recompute progress are left
+  untouched.
+* ``/admin/reset`` starts a new training round (an incremented generation).
+  Claims still computing at that moment finish as ``superseded`` with reason
+  ``training_reset`` and are *not* registered in the new round's batch
+  history; their job ids are unknown to the new round, so submitting them is
+  rejected as ``unknown_job``.
 
 All mutation is guarded by an ``asyncio.Lock``.  The simulated compute delay
 happens *outside* the lock so that other workers keep making progress.
@@ -135,10 +145,12 @@ class Trainer:
             b.batch_id: b for b in self.dataset.batches
         }
         self._lock = asyncio.Lock()
+        self._generation = 0  # training round; bumped by every reset
         self._reset_unlocked()
 
     # ------------------------------------------------------------------ state
     def _reset_unlocked(self) -> None:
+        self._generation += 1
         self.weights = np.zeros(self.dataset.n_features, dtype=np.float64)
         self.bias = 0.0
         self.version = 0
@@ -175,7 +187,7 @@ class Trainer:
     async def reset(self) -> dict:
         async with self._lock:
             self._reset_unlocked()
-            self._log("reset")
+            self._log("reset", generation=self._generation)
             return self.model_snapshot_unlocked()
 
     async def model_snapshot(self) -> dict:
@@ -185,6 +197,7 @@ class Trainer:
     def model_snapshot_unlocked(self) -> dict:
         return {
             "version": self.version,
+            "generation": self._generation,
             "weights": [float(w) for w in self.weights],
             "bias": float(self.bias),
             "learning_rate": self.config.learning_rate,
@@ -414,7 +427,12 @@ class Trainer:
         """Claim a batch and compute its gradient at the current weights.
 
         The weight snapshot is taken before the simulated delay, mirroring a
-        worker that starts computing immediately and returns later.
+        worker that starts computing immediately and returns later.  If the
+        lease lapses or the batch is taken over while the gradient is being
+        computed, the claim finishes as ``superseded`` (the job is recorded
+        as voided in the batch history); if the trainer was reset meanwhile,
+        the claim is voided with reason ``training_reset`` and the job is not
+        registered in the new round at all.
         """
 
         if phase not in ("auto", "normal", "recompute"):
@@ -530,6 +548,7 @@ class Trainer:
 
             job_id = uuid.uuid4().hex
             self._reserve_unlocked(batch_id, job_id)
+            generation = self._generation
             claimed_version = self.version
             claimed_weights = self.weights.copy()
             claimed_bias = float(self.bias)
@@ -557,6 +576,34 @@ class Trainer:
         loss = mse_loss(batch.X, batch.y, claimed_weights, claimed_bias)
 
         async with self._lock:
+            if generation != self._generation:
+                # The trainer was reset while this claim computed: the job
+                # belongs to a wiped round.  It is not registered in the new
+                # round's history, so its id stays unknown to /submit.
+                self.stats["superseded"] += 1
+                self._log(
+                    "claim_voided_by_reset",
+                    batch_id=batch_id,
+                    worker=worker_id,
+                    job_id=job_id,
+                    phase=phase,
+                    generation=generation,
+                    current_generation=self._generation,
+                )
+                return {
+                    "status": "superseded",
+                    "reason": "training_reset",
+                    "job_id": job_id,
+                    "batch_id": batch_id,
+                    "worker_id": worker_id,
+                    "phase": phase,
+                    "computed_version": claimed_version,
+                    "delay_ms": int(delay_ms),
+                    "lease_active": False,
+                    "pending_expires_in_ms": None,
+                    "model_version": self.version,
+                }
+
             job = Job(
                 job_id=job_id,
                 batch_id=batch_id,
@@ -570,9 +617,56 @@ class Trainer:
             )
             self._jobs[job_id] = job
             self._batch_jobs[batch_id].append(job_id)
-            # The claim succeeded but the recompute may have been resolved or
-            # the batch applied while this claim was computing: report it.
-            lease_alive = self._pending.get(batch_id) == job_id
+
+            # The lease may have lapsed or the batch may have been taken over
+            # while the gradient was computed outside the lock.  In either
+            # case the claim is void: record the job as superseded and report
+            # only this claim's own (dead) lease.  The takeover's reservation
+            # and any recompute progress are deliberately left untouched.
+            holder = self._pending.get(batch_id)
+            if holder is not None and holder != job_id:
+                void_reason = "batch_taken_over"
+            elif holder is None and self.batch_state[batch_id].applied:
+                # Taken over and already applied while we computed.
+                void_reason = "batch_taken_over"
+            else:
+                self._expire_pending_unlocked(batch_id)
+                void_reason = (
+                    None
+                    if self._pending.get(batch_id) == job_id
+                    else "lease_expired"
+                )
+            if void_reason is not None:
+                job.status = "superseded"
+                self.stats["superseded"] += 1
+                self._log(
+                    "claim_voided",
+                    batch_id=batch_id,
+                    worker=worker_id,
+                    job_id=job_id,
+                    phase=phase,
+                    reason=void_reason,
+                    holder_job_id=self._pending.get(batch_id),
+                )
+                return {
+                    "status": "superseded",
+                    "reason": void_reason,
+                    "job_id": job.job_id,
+                    "batch_id": batch_id,
+                    "worker_id": worker_id,
+                    "phase": phase,
+                    "computed_version": job.computed_version,
+                    "loss": job.loss,
+                    "delay_ms": job.delay_ms,
+                    "batch_size": batch.size,
+                    "lease_active": False,
+                    "pending_expires_in_ms": None,
+                    "pending_job_id": self._pending.get(batch_id),
+                    "batch_already_applied": self.batch_state[batch_id].applied,
+                    "recompute": self._recompute_status_for(batch_id),
+                    "model_version": self.version,
+                }
+
             return {
                 "status": "claimed",
                 "job_id": job.job_id,
@@ -586,7 +680,7 @@ class Trainer:
                 "delay_ms": job.delay_ms,
                 "batch_size": batch.size,
                 "model_version": self.version,
-                "lease_active": lease_alive,
+                "lease_active": True,
                 "pending_expires_in_ms": (
                     None if self._pending_expiry.get(batch_id) is None
                     else max(

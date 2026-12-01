@@ -11,5 +11,6 @@ services:
       TRAIN_N_BATCHES: "36"
       TRAIN_SEED: "20240607"
       TRAIN_DEFAULT_DELAY_MS: "0"
-      TRAIN_CLAIM_LEASE_MS: "5000"
+      # Override for quick lease-expiry demos: TRAIN_CLAIM_LEASE_MS=1000 docker compose up -d
+      TRAIN_CLAIM_LEASE_MS: "${TRAIN_CLAIM_LEASE_MS:-5000}"
     restart: unless-stopped

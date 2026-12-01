@@ -230,6 +230,157 @@ def test_recompute_claim_supersedes_inflight_normal_job(trainer):
     run(go())
 
 
+def test_slow_claim_voided_when_lease_expires_during_compute():
+    """A claim whose compute outlives its lease finishes as superseded."""
+    trainer = Trainer(
+        TrainerConfig(n_batches=4, learning_rate=0.1, claim_lease_ms=100)
+    )
+
+    async def go():
+        slow = asyncio.create_task(trainer.claim("A", "batch-000", delay_ms=250))
+        await asyncio.sleep(0.15)  # lease lapses while A computes; no reclaim
+        old = await slow
+        assert old["status"] == "superseded"
+        assert old["reason"] == "lease_expired"
+        assert old["lease_active"] is False
+        assert old["pending_expires_in_ms"] is None
+        # The voided job is recorded as superseded in the batch history.
+        detail = await trainer.batch_detail("batch-000")
+        assert [(j["job_id"], j["status"]) for j in detail["index"]] == [
+            (old["job_id"], "superseded")
+        ]
+        # Submitting the voided job stays superseded.
+        r = await trainer.submit("A", old["job_id"])
+        assert r["status"] == "superseded"
+        # The batch itself is free again.
+        c = await trainer.claim("B", "batch-000")
+        assert c["status"] == "claimed"
+        assert (await trainer.submit("B", c["job_id"]))["status"] == "applied"
+
+    run(go())
+
+
+def test_slow_claim_voided_when_batch_taken_over_during_compute():
+    """A takeover during compute voids the slow claim; the takeover's lease
+    and its fresh reservation are not affected by the old completion."""
+    trainer = Trainer(
+        TrainerConfig(n_batches=4, learning_rate=0.1, claim_lease_ms=200)
+    )
+
+    async def go():
+        slow = asyncio.create_task(trainer.claim("A", "batch-000", delay_ms=300))
+        await asyncio.sleep(0.05)
+        blocked = await trainer.claim("B", "batch-000")
+        assert blocked["status"] == "already_pending"
+        await asyncio.sleep(0.2)  # lease lapses during A's compute
+        take = await trainer.claim("B", "batch-000")
+        assert take["status"] == "claimed"
+        old = await slow
+        assert old["status"] == "superseded"
+        assert old["reason"] == "batch_taken_over"
+        # The response reports only the old claim's own (dead) lease, never
+        # the takeover's fresh one.
+        assert old["lease_active"] is False
+        assert old["pending_expires_in_ms"] is None
+        # The takeover's lease survived the old claim's completion.
+        detail = await trainer.batch_detail("batch-000")
+        assert detail["pending_job_id"] == take["job_id"]
+        assert detail["pending_expires_in_ms"] > 0
+        # Old submit is superseded; the takeover applies normally.
+        r = await trainer.submit("A", old["job_id"])
+        assert r["status"] == "superseded"
+        applied = await trainer.submit("B", take["job_id"])
+        assert applied["status"] == "applied"
+        detail = await trainer.batch_detail("batch-000")
+        by_id = {j["job_id"]: j["status"] for j in detail["index"]}
+        assert by_id[old["job_id"]] == "superseded"
+        assert by_id[take["job_id"]] == "applied"
+
+    run(go())
+
+
+def test_takeover_recompute_unaffected_by_voided_claim():
+    """A voided slow recompute claim must not disturb recompute progress."""
+    trainer = Trainer(
+        TrainerConfig(n_batches=6, learning_rate=0.1, claim_lease_ms=300)
+    )
+
+    async def go():
+        a = await trainer.claim("A", "batch-000", delay_ms=30)
+        for bid in ("batch-001", "batch-002"):
+            c = await trainer.claim("B", bid)
+            await trainer.submit("B", c["job_id"])
+        r = await trainer.submit("A", a["job_id"])
+        assert r["status"] == "recompute_required"
+
+        # Slow recompute claim: lease 300 ms, compute 500 ms.
+        slow = asyncio.create_task(
+            trainer.claim("A", "batch-000", delay_ms=500, phase="recompute")
+        )
+        await asyncio.sleep(0.38)  # lease lapses during the recompute
+        take = await trainer.claim("B", "batch-000", phase="recompute")
+        assert take["status"] == "claimed"
+        old = await slow
+        assert old["status"] == "superseded"
+        assert old["reason"] == "batch_taken_over"
+        # The recompute is still active and unresolved.
+        rec = await trainer.recompute_status()
+        assert rec["active"]["batch_id"] == "batch-000"
+        # The takeover submits and resolves the recompute.
+        rr = await trainer.submit("B", take["job_id"])
+        assert rr["status"] == "applied"
+        assert rr["recompute_resolved"] is True
+        assert (await trainer.recompute_status())["active"] is None
+        # The old job can no longer interfere.
+        s = await trainer.submit("A", old["job_id"])
+        assert s["status"] in ("superseded", "already_applied")
+
+    run(go())
+
+
+def test_reset_during_compute_voids_inflight_claim():
+    """Reset mid-compute: the old claim is voided, the new round's history
+    only holds new-round jobs, and old job ids are unknown."""
+    trainer = Trainer(
+        TrainerConfig(n_batches=4, learning_rate=0.1, claim_lease_ms=5000)
+    )
+
+    async def go():
+        slow = asyncio.create_task(trainer.claim("A", "batch-000", delay_ms=300))
+        await asyncio.sleep(0.05)
+        # Other batches keep progressing while the slow claim computes.
+        b = await trainer.claim("B", "batch-001")
+        rb = await trainer.submit("B", b["job_id"])
+        assert rb["status"] == "applied"
+        # The reset completes without waiting for the slow compute.
+        snap = await trainer.reset()
+        assert snap["version"] == 0
+        assert not slow.done()
+        old = await slow
+        assert old["status"] == "superseded"
+        assert old["reason"] == "training_reset"
+        assert old["lease_active"] is False
+        assert old["pending_expires_in_ms"] is None
+        # The new round's history holds no old-round jobs.
+        detail = await trainer.batch_detail("batch-000")
+        assert detail["index"] == []
+        # The old job id is unknown to the new round.
+        r = await trainer.submit("A", old["job_id"])
+        assert r["status"] == "rejected"
+        assert r["reason"] == "unknown_job"
+        # The old result did not touch the fresh model.
+        assert (await trainer.model_snapshot())["version"] == 0
+        # The new round works and only records its own jobs.
+        c = await trainer.claim("B", "batch-000")
+        assert c["status"] == "claimed"
+        rr = await trainer.submit("B", c["job_id"])
+        assert rr["status"] == "applied"
+        detail = await trainer.batch_detail("batch-000")
+        assert [j["job_id"] for j in detail["index"]] == [c["job_id"]]
+
+    run(go())
+
+
 def test_two_workers_full_protocol_converges(trainer):
     async def go():
         initial = (await trainer.model_snapshot())["training_mse"]
